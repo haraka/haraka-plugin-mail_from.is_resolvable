@@ -1,151 +1,241 @@
-'use strict'
+import net from 'node:net'
 
-// Check MAIL FROM domain is resolvable to an MX
-const net = require('node:net')
-const DSN = require('haraka-dsn')
-const net_utils = require('haraka-net-utils')
+import { DENY, DENYSOFT } from '@haraka/constants'
+import DSN from '@haraka/dsn'
+import * as net_utils from '@haraka/net-utils'
 
-exports.register = function () {
-  this.load_ini()
+/**
+ * @typedef {'address_literal' | 'implicit_mx' | 'mx_ip' | 'has_fwd_dns' | 'no_mx' | 'null_mx' | 'no_valid_mx'} Verdict
+ */
+
+const DEFAULT_BOGUS_IP = '^(?:0\\.0\\.0\\.0|255\\.255\\.255\\.255|127\\.)'
+const DEFAULT_TIMEOUT_MS = 5000
+// setTimeout fires at once for a longer delay
+const MAX_TIMER_MS = 2 ** 31 - 1
+
+/** @type {Record<string, 'deny' | 'defer' | 'no'>} */
+const NO_MX_MODES = {
+  deny: 'deny',
+  true: 'deny',
+  defer: 'defer',
+  false: 'defer',
+  no: 'no',
 }
 
-exports.load_ini = function () {
+export function register() {
+  this.load_ini()
+  this.register_hook('mail', 'is_resolvable')
+}
+
+export function load_ini() {
   this.cfg = this.config.get(
     'mail_from.is_resolvable.ini',
-    {
-      booleans: ['-main.allow_mx_ip'],
-    },
-    () => {
-      this.load_ini()
-    },
+    { booleans: ['-main.allow_mx_ip'] },
+    () => this.load_ini(),
   )
 
-  this.re_bogus_ip = new RegExp(
-    this.cfg.main.re_bogus_ip ||
-      '^(?:0\\.0\\.0\\.0|255\\.255\\.255\\.255|127\\.)',
-  )
+  this.re_bogus_ip = this.load_bogus_ip(this.cfg.main.re_bogus_ip)
 
-  const modes = { no: 'no', false: 'defer', defer: 'defer' }
-  this.reject_no_mx = modes[this.cfg.reject.no_mx] || 'deny'
+  const no_mx = String(this.cfg.reject?.no_mx ?? 'deny')
+  if (Object.hasOwn(NO_MX_MODES, no_mx)) {
+    this.reject_no_mx = NO_MX_MODES[no_mx]
+  } else {
+    this.logerror(`[reject] no_mx=${no_mx} is not deny, defer, or no`)
+    this.reject_no_mx = 'deny'
+  }
 
-  // Soft cap on how long we'll wait for DNS per call.
-  this.dns_timeout_ms = parseInt(this.cfg.main.timeout_ms, 10) || 5000
+  this.dns_timeout_ms = this.load_timeout(this.cfg.main.timeout_ms)
 }
 
-// Soft timeout: rejects the await after `ms` ms to bound transaction latency
+/**
+ * @param {string | undefined} source [main] re_bogus_ip
+ * @returns {RegExp}
+ */
+export function load_bogus_ip(source) {
+  try {
+    return new RegExp(source || DEFAULT_BOGUS_IP)
+  } catch (err) {
+    this.logerror(`re_bogus_ip: ${err.message}`)
+    return new RegExp(DEFAULT_BOGUS_IP)
+  }
+}
+
+/**
+ * @param {unknown} value [main] timeout_ms
+ * @returns {number} milliseconds
+ */
+export function load_timeout(value) {
+  if (value === undefined || value === '') return DEFAULT_TIMEOUT_MS
+  const ms = Number(value)
+  if (ms > 0 && ms <= MAX_TIMER_MS) return ms
+  this.logerror(`timeout_ms=${value} is not between 1 and ${MAX_TIMER_MS}`)
+  return DEFAULT_TIMEOUT_MS
+}
+
+/**
+ * @template T
+ * @param {Promise<T>} promise
+ * @param {number} ms
+ * @param {string} label
+ * @returns {Promise<T>} rejects with code ETIMEOUT after ms
+ */
 function with_timeout(promise, ms, label) {
+  /** @type {NodeJS.Timeout | undefined} */
   let timer
-  const timeoutPromise = new Promise((_, reject) => {
+  const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      const err = new Error(`${label} timed out after ${ms}ms`)
-      err.code = 'ETIMEOUT'
-      reject(err)
+      reject(
+        Object.assign(new Error(`${label} timed out after ${ms}ms`), {
+          code: 'ETIMEOUT',
+        }),
+      )
     }, ms)
   })
-  return Promise.race([promise, timeoutPromise]).finally(() =>
-    clearTimeout(timer),
+  return /** @type {Promise<T>} */ (Promise.race([promise, timeout])).finally(
+    () => clearTimeout(timer),
   )
 }
 
-exports.hook_mail = async function (next, connection, params) {
-  const mail_from = params[0]
+/**
+ * @param {string | undefined} ip
+ * @returns {boolean} whether ip is an address mail could be sent from
+ */
+export function is_usable_ip(ip) {
+  if (net.isIPv4(ip ?? '')) return !this.re_bogus_ip.test(ip)
+  if (net.isIPv6(ip ?? '')) return !net_utils.ipv6_bogus(ip)
+  return false
+}
+
+/**
+ * @param {string} domain
+ * @returns {Promise<Array<{ exchange: string, priority: number }>>} empty when the domain has no MX
+ */
+async function lookup_mx(domain) {
+  try {
+    return await net_utils.getDnsResolver().resolveMx(domain)
+  } catch (err) {
+    if (err.code === 'ENODATA' || err.code === 'ENOTFOUND') return []
+    throw err
+  }
+}
+
+/**
+ * @param {string} domain a domain or an address literal, such as [192.0.2.1]
+ * @param {any} [connection] for debug logging
+ * @returns {Promise<Verdict>}
+ * @throws a temporary DNS error, or one with code ETIMEOUT when a lookup outlasts timeout_ms
+ */
+export async function check_domain(domain, connection) {
+  const literal = /^\[(?:ipv6:)?(.+)\]$/i.exec(domain)
+  if (literal) {
+    return this.is_usable_ip(literal[1]) ? 'address_literal' : 'no_valid_mx'
+  }
+
+  const ms = this.dns_timeout_ms
+  const mxes = await with_timeout(lookup_mx(domain), ms, 'MX lookup')
+  connection?.logdebug(this, `${domain}: MX => ${JSON.stringify(mxes)}`)
+
+  // RFC 5321 §5.1: without an MX, the domain's own address is the implicit MX
+  if (!mxes.length) {
+    const implicit = await with_timeout(
+      net_utils.get_implicit_mx(domain),
+      ms,
+      'A/AAAA lookup',
+    )
+    return implicit.some((mx) => this.is_usable_ip(mx.exchange))
+      ? 'implicit_mx'
+      : 'no_mx'
+  }
+
+  // RFC 7505
+  const [first] = mxes
+  if (mxes.length === 1 && first.priority === 0 && first.exchange === '') {
+    return 'null_mx'
+  }
+
+  if (
+    this.cfg.main.allow_mx_ip &&
+    mxes.some((mx) => net.isIP(mx.exchange) && this.is_usable_ip(mx.exchange))
+  ) {
+    return 'mx_ip'
+  }
+
+  const hostnames = mxes
+    .map((mx) => mx.exchange)
+    .filter((exchange) => exchange && !net.isIP(exchange))
+  if (!hostnames.length) return 'no_valid_mx'
+
+  const settled = await with_timeout(
+    Promise.allSettled(hostnames.map((h) => net_utils.get_implicit_mx(h))),
+    ms,
+    'MX-host resolution',
+  )
+  connection?.logdebug(this, `resolved MX => ${JSON.stringify(settled)}`)
+
+  const usable = settled.some(
+    (s) =>
+      s.status === 'fulfilled' &&
+      s.value.some((mx) => this.is_usable_ip(mx.exchange)),
+  )
+  if (usable) return 'has_fwd_dns'
+
+  // get_implicit_mx only rejects on a temporary error
+  const failed = settled.find((s) => s.status === 'rejected')
+  if (failed) throw failed.reason
+  return 'no_valid_mx'
+}
+
+/**
+ * @param {(code?: number, msg?: string | object) => void} next
+ * @param {any} connection
+ * @param {[{ host?: string | null }]} params the MAIL FROM address
+ */
+export async function is_resolvable(next, connection, params) {
+  const domain = params[0]?.host
   const { results } = connection.transaction
 
-  // ignore MAIL FROM without an @
-  if (!mail_from.host) {
+  if (!domain) {
     results.add(this, { skip: 'null host' })
     return next()
   }
 
-  const domain = mail_from.host
-
   connection.logdebug(this, `resolving MX for domain ${domain}`)
 
-  let exchanges
+  /** @type {Verdict} */
+  let verdict
   try {
-    exchanges = await with_timeout(
-      net_utils.get_mx(domain),
-      this.dns_timeout_ms,
-      'MX lookup',
-    )
+    verdict = await this.check_domain(domain, connection)
   } catch (err) {
     results.add(this, { err: err.message })
+    if (!err.code) {
+      connection.logerror(this, err.stack)
+      return next(DENYSOFT, 'Temporary failure checking your FROM address')
+    }
     return next(DENYSOFT, `Temp. resolver error (${err.code})`)
   }
 
-  connection.logdebug(this, `${domain}: MX => ${JSON.stringify(exchanges)}`)
-
-  if (!exchanges || !exchanges.length) {
-    results.add(this, { fail: 'has_fwd_dns', emit: true })
-    if (this.reject_no_mx === 'no') return next()
-    else
+  switch (verdict) {
+    case 'address_literal':
+    case 'implicit_mx':
+    case 'mx_ip':
+    case 'has_fwd_dns':
+      results.add(this, { pass: verdict, emit: true })
+      return next()
+    case 'null_mx':
+      results.add(this, { fail: 'null_mx', emit: true })
+      if (this.reject_no_mx === 'no') return next()
       return next(
-        this.reject_no_mx === 'deny' ? DENY : DENYSOFT,
-        'No MX for your FROM address',
+        DENY,
+        DSN.sec_null_mx_sender(`Null MX: ${domain} does not send mail`),
       )
-  }
-
-  // Null MX (RFC 7505) — domain explicitly sends no mail
-  if (
-    exchanges.length === 1 &&
-    exchanges[0].priority === 0 &&
-    exchanges[0].exchange === ''
-  ) {
-    results.add(this, { fail: 'null_mx', emit: true })
-    if (this.reject_no_mx === 'no') return next()
-    return next(
-      DENY,
-      DSN.sec_null_mx_sender(`Null MX: ${domain} does not send mail`),
-    )
-  }
-
-  if (this.cfg.main.allow_mx_ip) {
-    for (const mx of exchanges) {
-      if (
-        (net.isIPv4(mx.exchange) && !this.re_bogus_ip.test(mx.exchange)) ||
-        (net.isIPv6(mx.exchange) && !net_utils.ipv6_bogus(mx.exchange))
-      ) {
-        results.add(this, { pass: 'implicit_mx', emit: true })
-        return next()
-      }
-    }
-  }
-
-  // filter out the implicit MX and resolve the remaining MX hostnames
-  const mx_hostnames = exchanges.filter(
-    (a) => a.exchange && !net.isIP(a.exchange),
-  )
-  if (mx_hostnames.length) {
-    try {
-      const resolved = await with_timeout(
-        net_utils.resolve_mx_hosts(mx_hostnames),
-        this.dns_timeout_ms,
-        'MX-host resolution',
-      )
-      connection.logdebug(this, `resolved MX => ${JSON.stringify(resolved)}`)
-      if (resolved.length) {
-        for (const mx of resolved) {
-          if (
-            (net.isIPv4(mx.exchange) && !this.re_bogus_ip.test(mx.exchange)) ||
-            (net.isIPv6(mx.exchange) && !net_utils.ipv6_bogus(mx.exchange))
-          ) {
-            results.add(this, { pass: 'has_fwd_dns', emit: true })
-            return next()
-          }
-        }
-      }
-    } catch (err) {
-      // resolve_mx_hosts ignores errors so this is unlikely to happen
-      results.add(this, { err: err.message })
-      return next(DENYSOFT, `Temp. resolver error (${err.code})`)
-    }
   }
 
   results.add(this, { fail: 'has_fwd_dns', emit: true })
   if (this.reject_no_mx === 'no') return next()
-  else
-    return next(
-      this.reject_no_mx === 'deny' ? DENY : DENYSOFT,
-      'No valid MX for your FROM address',
-    )
+  next(
+    this.reject_no_mx === 'deny' ? DENY : DENYSOFT,
+    verdict === 'no_mx'
+      ? 'No MX for your FROM address'
+      : 'No valid MX for your FROM address',
+  )
 }
